@@ -608,6 +608,94 @@ run_claude() {
     return "$exit_code"
 }
 
+run_gemini() {
+    local prompt="$1" logfile="$2"
+    # tool_surface: "default" (read+write code+git, all GitHub tools) or
+    # "mention" (read-only code+git, 4 safe GitHub tools). Mirrors the
+    # CLAUDE_ALLOWED_TOOLS_DEFAULT / _MENTION distinction from run_claude().
+    local tool_surface="${3:-default}"
+    local gemini_pid ceiling_pid
+    local exit_code=0
+
+    local gemini_session_id
+    gemini_session_id=$(uuidgen | tr 'A-Z' 'a-z')
+    # Reuse LAST_CLAUDE_SESSION_ID — bot-cost.py and post_bot_comment both
+    # read this variable to scope token attribution to this run.
+    export LAST_CLAUDE_SESSION_ID="$gemini_session_id"
+
+    log "Starting Gemini (model=${GEMINI_MODEL:-gemini-2.5-pro}, surface=$tool_surface, session=$gemini_session_id)"
+    echo "--- GEMINI START at $(date "+%Y-%m-%dT%H:%M:%S") ---" >> "$logfile"
+
+    # Strip GitHub credentials and Anthropic key — Gemini runner must not
+    # see them. GEMINI_API_KEY is explicitly passed; MCP server loads
+    # the GitHub App key from its key file, not from the environment.
+    env \
+        -u GH_TOKEN -u GITHUB_TOKEN -u GH_APP_TOKEN -u GITHUB_APP_ID \
+        -u ANTHROPIC_API_KEY \
+        HOME="$HOME" PATH="$PATH" \
+        GEMINI_API_KEY="$GEMINI_API_KEY" \
+        GEMINI_MODEL="${GEMINI_MODEL:-gemini-2.5-pro}" \
+        HTTPS_PROXY="$HTTPS_PROXY" HTTP_PROXY="$HTTP_PROXY" NO_PROXY="$NO_PROXY" \
+        node /Users/aetherclaude/bin/gemini-runner.js \
+            --prompt "$prompt" \
+            --model "${GEMINI_MODEL:-gemini-2.5-pro}" \
+            --session-id "$gemini_session_id" \
+            --tool-surface "$tool_surface" \
+        >> "$logfile" 2>&1 &
+    gemini_pid=$!
+
+    # Hard-ceiling watchdog. Gemini-runner writes no streaming JSONL, so
+    # we can't use the mtime-based heartbeat that run_claude() uses. A
+    # hard wall is sufficient — the Node.js process either finishes or
+    # the ceiling kills it.
+    (
+        sleep "$CLAUDE_HARD_CEILING"
+        if kill -0 "$gemini_pid" 2>/dev/null; then
+            log "CEILING: Gemini runner hit hard ceiling ${CLAUDE_HARD_CEILING}s (PID $gemini_pid), killing"
+            kill -TERM "$gemini_pid" 2>/dev/null
+            sleep 5
+            kill -9 "$gemini_pid" 2>/dev/null
+        fi
+    ) &
+    ceiling_pid=$!
+
+    wait "$gemini_pid"
+    exit_code=$?
+    kill "$ceiling_pid" 2>/dev/null || true
+    wait "$ceiling_pid" 2>/dev/null || true
+
+    if [ "$exit_code" -eq 143 ] || [ "$exit_code" -eq 137 ]; then
+        log "ERROR: Gemini runner was killed by ceiling watchdog (exit $exit_code)"
+        return 1
+    fi
+    return "$exit_code"
+}
+
+# run_llm — provider-agnostic wrapper.
+#
+# Drop-in replacement for run_claude() across all call sites. Dispatches to
+# run_gemini() when GEMINI_API_KEY is set (and LLM_PROVIDER != "anthropic"),
+# otherwise falls through to run_claude().
+#
+# $1  prompt text
+# $2  logfile path
+# $3  tool surface: "default" | "mention" (default: "default")
+#     run_claude() callers that previously passed $CLAUDE_ALLOWED_TOOLS_MENTION
+#     should now pass the string "mention" instead.
+run_llm() {
+    local prompt="$1" logfile="$2" tool_surface="${3:-default}"
+
+    if [[ -n "${GEMINI_API_KEY:-}" && "${LLM_PROVIDER:-}" != "anthropic" ]]; then
+        run_gemini "$prompt" "$logfile" "$tool_surface"
+    else
+        if [[ "$tool_surface" == "mention" ]]; then
+            run_claude "$prompt" "$logfile" "$CLAUDE_ALLOWED_TOOLS_MENTION"
+        else
+            run_claude "$prompt" "$logfile"
+        fi
+    fi
+}
+
 # --- Skill loader: reads prompt template from skills directory ---
 load_skill() {
     local skill_name="$1"
@@ -897,7 +985,7 @@ review_single_pr() {
     prompt=$(render_skill_full "review-pr" "PR_NUMBER" "$pr_number" "PR_TITLE" "$pr_title" "PR_AUTHOR" "$pr_author" "PR_FILES" "$pr_files" "PR_DIFF" "$sanitized_diff" "COPILOT_COMMENTS" "$copilot_comments")
 
     cd "$WORKSPACE"
-    run_claude "$prompt" "$review_log" || {
+    run_llm "$prompt" "$review_log" || {
         log "ERROR: PR review failed for #${pr_number}"
         return 1
     }
@@ -1025,7 +1113,7 @@ print('yes' if row else '')
         prompt=$(render_skill "$skill_template" "PR_NUMBER" "$pr_number" "PR_AUTHOR" "$pr_author" "CI_CONTEXT" "$ci_context" "HEAD_SHA" "$head_sha" "COPILOT_COMMENTS" "$copilot_comments")
 
         cd "$WORKSPACE"
-        run_claude "$prompt" "$ci_log" || {
+        run_llm "$prompt" "$ci_log" || {
             log "ERROR: CI explanation failed for PR #${pr_number}"
             continue
         }
@@ -1097,7 +1185,7 @@ print('yes' if row else '')
         prompt=$(render_skill "$skill_template" "ISSUE_NUMBER" "$number" "ISSUE_TITLE" "$title" "ISSUE_BODY" "$sanitized_body" "SEARCH_RESULTS" "$search_results")
 
         cd "$WORKSPACE"
-        run_claude "$prompt" "$dup_log" || log "ERROR: Duplicate check failed for #${number}"
+        run_llm "$prompt" "$dup_log" || log "ERROR: Duplicate check failed for #${number}"
     done
 }
 
@@ -1154,7 +1242,7 @@ print(json.dumps(json.loads(opener.open(req, timeout=10).read()).get('data',{}).
         prompt=$(render_skill "$skill_template" "DISC_NUMBER" "$disc_number" "DISC_TITLE" "$disc_title" "DISC_AUTHOR" "$disc_author" "DISC_CATEGORY" "$disc_category")
 
         cd "$WORKSPACE"
-        run_claude "$prompt" "$disc_log" || log "ERROR: Discussion response failed for #${disc_number}"
+        run_llm "$prompt" "$disc_log" || log "ERROR: Discussion response failed for #${disc_number}"
         count=$((count + 1))
     done
 }
@@ -1463,7 +1551,7 @@ skill_process_issues() {
             prompt=$(render_skill "$skill_template"                 "ISSUE_NUMBER" "$number"                 "ISSUE_TITLE" "$title"                 "ISSUE_BODY" "$issue_body"                 "ISSUE_COMMENTS" "$issue_comments"                 "ATTACHMENTS" "$attachments_section"                 "WORKSPACE" "$WORKSPACE")
 
             cd "$WORKSPACE"
-            run_claude "$prompt" "$triage_log" || {
+            run_llm "$prompt" "$triage_log" || {
                 log "ERROR: Triage failed for issue #${number}"
                 record_action "$number" "triage" "failed" "failure" "Claude Code exited non-zero"
                 set_state "issue_${number}_state" "failed"
@@ -1586,7 +1674,7 @@ skill_process_issues() {
                 prompt=$(render_skill "$skill_template"                     "ISSUE_NUMBER" "$number"                     "ISSUE_TITLE" "$title"                     "ISSUE_BODY" "$issue_body"                     "ISSUE_COMMENTS" "$issue_comments"                     "ATTACHMENTS" "$attachments_section")
 
                 cd "$WORKSPACE"
-                if ! run_claude "$prompt" "$triage_log"; then
+                if ! run_llm "$prompt" "$triage_log"; then
                     log "ERROR: continue-triage failed for #${number}"
                     record_action "$number" "continue-triage" "waiting" "failure" "Claude exited non-zero"
                     processed=$((processed + 1))
@@ -1756,11 +1844,11 @@ ${rejected_pr_comments:-No comments}"
             prompt=$(render_skill "$skill_template" "ISSUE_NUMBER" "$number" "ISSUE_TITLE" "$title" "ISSUE_BODY" "$issue_body" "ISSUE_COMMENTS" "$issue_comments" "ATTACHMENTS" "$attachments_section" "RETRY_CONTEXT" "$retry_context" "BRANCH" "$branch" "WORKSPACE" "$WORKTREE")
 
             record_action "$number" "implement" "implement" "started"
-            log "Running Claude Code for issue #${number}"
+            log "Running LLM agent for issue #${number}"
             cd "$WORKTREE"
-            run_claude "$prompt" "$issue_log" || {
-                log "ERROR: Claude Code failed for issue #${number} (see ${issue_log})"
-                record_action "$number" "implement" "failed" "failure" "Claude Code exited non-zero"
+            run_llm "$prompt" "$issue_log" || {
+                log "ERROR: LLM agent failed for issue #${number} (see ${issue_log})"
+                record_action "$number" "implement" "failed" "failure" "LLM agent exited non-zero"
                 set_state "issue_${number}_state" "failed"
                 cd "$WORKSPACE"
                 git worktree remove "$WORKTREE" --force 2>/dev/null
@@ -2309,7 +2397,7 @@ if [ -f "$MENTION_FILE" ]; then
                 "MENTION_BODY" "$mention_body" \
                 "MENTION_COMMENTS" "$mention_comments" \
                 "WORKSPACE" "$WORKSPACE")
-            run_claude "$mention_prompt" "$mention_log" "$CLAUDE_ALLOWED_TOOLS_MENTION" || {
+            run_llm "$mention_prompt" "$mention_log" "mention" || {
                 log "ERROR: @Mention response failed for #${MENTION_NUMBER}"
             }
             log "--- @Mention Response complete for #${MENTION_NUMBER} ---"

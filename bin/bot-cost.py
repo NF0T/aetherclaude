@@ -27,24 +27,36 @@ import sys
 from datetime import datetime, timezone
 
 # ---------------------------------------------------------------------------
-# PRICING — UPDATE-ME when Anthropic published prices change.
-# Source: https://www.anthropic.com/pricing (values as of 2026-05).
-# All rates are USD per 1,000,000 tokens.
+# PRICING — UPDATE-ME when published prices change.
+# Source: https://www.anthropic.com/pricing, https://ai.google.dev/pricing
+# (values as of 2026-05). All rates are USD per 1,000,000 tokens.
+#
+# Anthropic:
 #   cache_read   ≈ 0.10x base input  (cached prompt-read discount)
 #   cache_create = 2.00x base input  (1-HOUR ephemeral cache surcharge)
 #
-# Cache_create uses the 1-hour rate, not the 5-minute rate (1.25x), because
-# Claude Code defaults to ephemeral_1h_input_tokens — confirmed by
-# inspecting session JSONLs (`cache_creation.ephemeral_1h_input_tokens`
-# is populated; 5m field stays at 0). Earlier table used 5-min rates and
-# was under-attributing cache writes by 37%.
+#   Cache_create uses the 1-hour rate, not the 5-minute rate (1.25x), because
+#   Claude Code defaults to ephemeral_1h_input_tokens — confirmed by
+#   inspecting session JSONLs (`cache_creation.ephemeral_1h_input_tokens`
+#   is populated; 5m field stays at 0). Earlier table used 5-min rates and
+#   was under-attributing cache writes by 37%.
+#
+# Gemini:
+#   cache_read   = cached content read rate (context caching)
+#   cache_create = 0.0 — gemini-runner.js does not use explicit cache
+#                  creation; cachedContentTokenCount maps to cache_read.
+#   Rates shown are for prompts ≤200k tokens (standard pricing tier).
 # ---------------------------------------------------------------------------
 PRICING = {
+    # Anthropic
     'claude-fable-5':    {'input': 10.0, 'cache_read': 1.00, 'cache_create': 20.00, 'output': 50.0},
     'claude-opus-4-8':   {'input':  5.0, 'cache_read': 0.50, 'cache_create': 10.00, 'output': 25.0},
     'claude-opus-4-7':   {'input':  5.0, 'cache_read': 0.50, 'cache_create': 10.00, 'output': 25.0},
     'claude-sonnet-4-6': {'input':  3.0, 'cache_read': 0.30, 'cache_create':  6.00, 'output': 15.0},
     'claude-haiku-4-5':  {'input':  1.0, 'cache_read': 0.10, 'cache_create':  2.00, 'output':  5.0},
+    # Google Gemini
+    'gemini-2.5-pro':    {'input':  1.25, 'cache_read': 0.31, 'cache_create': 0.0, 'output': 10.0},
+    'gemini-2.5-flash':  {'input':  0.15, 'cache_read': 0.04, 'cache_create': 0.0, 'output':  0.60},
 }
 FALLBACK_MODEL = 'claude-sonnet-4-6'
 

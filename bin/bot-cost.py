@@ -55,8 +55,22 @@ PRICING = {
     'claude-sonnet-4-6': {'input':  3.0, 'cache_read': 0.30, 'cache_create':  6.00, 'output': 15.0},
     'claude-haiku-4-5':  {'input':  1.0, 'cache_read': 0.10, 'cache_create':  2.00, 'output':  5.0},
     # Google Gemini
-    'gemini-2.5-pro':    {'input':  1.25, 'cache_read': 0.31, 'cache_create': 0.0, 'output': 10.0},
-    'gemini-2.5-flash':  {'input':  0.15, 'cache_read': 0.04, 'cache_create': 0.0, 'output':  0.60},
+    # cache_create holds the hourly storage rate ($/1M tokens/hour), not a
+    # per-write surcharge as in Anthropic's model. It is currently always
+    # charged as 0 because gemini-runner.js sets cache_creation_input_tokens=0.
+    # Documented here for completeness so the field is correct if caching
+    # is enabled in future.
+    #
+    # gemini-3.1-pro-preview has context-length-dependent pricing. The rates
+    # below are for prompts ≤200k tokens (the common case for our runs). The
+    # >200k tier is: input $4.00, cache_read $0.40, output $18.00. We cannot
+    # accurately apply the threshold here because cost_for() only sees the
+    # summed token totals across all turns, not per-turn prompt sizes. If a
+    # session regularly exceeds 200k tokens per turn, costs will be understated.
+    'gemini-2.5-pro':           {'input':  1.25, 'cache_read': 0.31, 'cache_create': 0.0,  'output': 10.0},
+    'gemini-2.5-flash':         {'input':  0.15, 'cache_read': 0.04, 'cache_create': 0.0,  'output':  0.60},
+    'gemini-3.5-flash':         {'input':  1.50, 'cache_read': 0.15, 'cache_create': 1.0,  'output':  9.0},
+    'gemini-3.1-pro-preview':   {'input':  2.00, 'cache_read': 0.20, 'cache_create': 4.50, 'output': 12.0},
 }
 FALLBACK_MODEL = 'claude-sonnet-4-6'
 
